@@ -1,5 +1,7 @@
 import os
 import json
+import joblib
+import pandas as pd
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,23 +9,31 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 
-# 1. Load environment variables dari .env
+# 1. Load environment variables & inisialisasi Gemini Client
 load_dotenv()
 api_key = os.getenv("GEMINI_API_KEY")
-
 if not api_key:
-    raise ValueError("GEMINI_API_KEY belum diatur di file .env!")
+    raise ValueError("GEMINI_API_KEY belum diatur!")
 
 client = genai.Client(api_key=api_key)
 
-# 2. Inisialisasi Aplikasi FastAPI
+# 2. Load artefak model Machine Learning
+MODEL_PATH = "model_complexity.joblib"
+if os.path.exists(MODEL_PATH):
+    ml_artifact = joblib.load(MODEL_PATH)
+    ml_model = ml_artifact["model"]
+    ml_features = ml_artifact["features"]
+else:
+    ml_model = None
+    ml_features = []
+
+# 3. Inisialisasi Aplikasi FastAPI
 app = FastAPI(
     title="Aneka Furniture AI Service",
-    description="REST API Layanan AI (Ekstraksi Spesifikasi Custom & Generative AI) - Tim A26-CS022",
-    version="1.0.0"
+    description="REST API Layanan Generative AI & Machine Learning - Tim A26-CS022",
+    version="2.0.0"
 )
 
-# 3. Konfigurasi CORS agar bisa diakses oleh Front-End / Back-End Full-Stack
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -32,13 +42,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 4. Skema Request & Response (Pydantic)
+# ================= SKEMA GENERATIVE AI =================
 class InputPesananRequest(BaseModel):
-    teks_pesanan: str = Field(
-        ..., 
-        min_length=5, 
-        description="Teks chat atau catatan pesanan mentah dari pelanggan"
-    )
+    teks_pesanan: str = Field(..., min_length=5, max_length=4000)
 
 class HasilEkstraksiPesanan(BaseModel):
     nama_pelanggan: str | None = Field(description="Nama pelanggan jika disebutkan, jika tidak isi null")
@@ -52,16 +58,37 @@ class HasilEkstraksiPesanan(BaseModel):
     ringkasan_spesifikasi: str = Field(description="Ringkasan spesifikasi produk yang padat (1-2 kalimat) untuk tim produksi")
     draf_pesan_konfirmasi: str = Field(description="Draf pesan WhatsApp yang sopan untuk mengonfirmasi detail pesanan & DP ke pelanggan")
 
-# 5. Endpoint Health Check
+# ================= SKEMA MACHINE LEARNING =================
+class InputKompleksitasRequest(BaseModel):
+    customer_segment: str = Field(..., example="Retail")
+    product_category: str = Field(..., example="Bedroom")
+    product_type: str = Field(..., example="Wardrobe")
+    material_type: str = Field(..., example="Plywood")
+    is_custom: str | int | bool = Field(..., example="Yes")
+    finishing_level: str = Field(..., example="High")
+    length_cm: float = Field(..., example=150.0)
+    width_cm: float = Field(..., example=60.0)
+    height_cm: float = Field(..., example=220.0)
+    panel_count: int = Field(..., example=8)
+    quantity: int = Field(..., example=1)
+    design_revision: int = Field(..., example=2)
+    assembly_service_requested: str | int | bool = Field(..., example="Yes")
+    delivery_deadline_days: int = Field(..., example=14)
+
+class HasilPrediksiKompleksitas(BaseModel):
+    complexity_class: str
+    probabilities: dict[str, float]
+
+# ================= ENDPOINTS =================
 @app.get("/")
 def health_check():
     return {
         "status": "online",
         "service": "Aneka Furniture AI API",
-        "model": "gemini-3.5-flash-lite"
+        "genai_model": "gemini-3.5-flash-lite",
+        "ml_model_loaded": ml_model is not None
     }
 
-# 6. Endpoint Utama Ekstraksi & Generative AI
 @app.post("/api/extract-order", response_model=HasilEkstraksiPesanan)
 def extract_order(request: InputPesananRequest):
     try:
@@ -73,7 +100,6 @@ def extract_order(request: InputPesananRequest):
         Teks Pesanan Mentah:
         \"\"\"{request.teks_pesanan}\"\"\"
         """
-
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt,
@@ -85,4 +111,26 @@ def extract_order(request: InputPesananRequest):
         )
         return json.loads(response.text)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal memproses permintaan AI: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Gagal memproses GenAI: {str(e)}")
+
+@app.post("/api/predict-complexity", response_model=HasilPrediksiKompleksitas)
+def predict_complexity(request: InputKompleksitasRequest):
+    if ml_model is None:
+        raise HTTPException(status_code=503, detail="Model Machine Learning belum tersedia di server.")
+    try:
+        input_dict = request.model_dump()
+        df_input = pd.DataFrame([input_dict])[ml_features]
+        
+        pred_label = str(ml_model.predict(df_input)[0])
+        proba_values = ml_model.predict_proba(df_input)[0]
+        proba_dict = {
+            str(cls): round(float(prob), 4)
+            for cls, prob in zip(ml_model.classes_, proba_values)
+        }
+        
+        return {
+            "complexity_class": pred_label,
+            "probabilities": proba_dict
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Gagal memproses prediksi ML: {str(e)}")
