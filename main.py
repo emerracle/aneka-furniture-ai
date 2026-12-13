@@ -1,7 +1,6 @@
 import os
 import json
-import traceback
-import joblib
+import pandas as pd
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,6 +19,7 @@ ml_features = []
 ml_load_error = None
 
 try:
+    import joblib
     if os.path.exists(MODEL_PATH):
         ml_artifact = joblib.load(MODEL_PATH)
         ml_model = ml_artifact["model"]
@@ -32,7 +32,7 @@ except Exception as e:
 app = FastAPI(
     title="Aneka Furniture AI Service",
     description="REST API Layanan Generative AI & Machine Learning - Tim A26-CS022",
-    version="2.1.0"
+    version="2.2.0"
 )
 
 app.add_middleware(
@@ -120,11 +120,10 @@ def predict_complexity(request: InputKompleksitasRequest):
         raise HTTPException(status_code=503, detail=f"Model ML tidak siap: {ml_load_error}")
     try:
         input_dict = request.model_dump()
-        # Susun urutan fitur sesuai ml_features tanpa pandas
-        row_values = [[input_dict[feat] for feat in ml_features]]
+        df_input = pd.DataFrame([input_dict])[ml_features]
 
-        pred_label = str(ml_model.predict(row_values)[0])
-        proba_values = ml_model.predict_proba(row_values)[0]
+        pred_label = str(ml_model.predict(df_input)[0])
+        proba_values = ml_model.predict_proba(df_input)[0]
         proba_dict = {
             str(cls): round(float(prob), 4)
             for cls, prob in zip(ml_model.classes_, proba_values)
